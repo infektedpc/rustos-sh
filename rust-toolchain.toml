@@ -1,0 +1,5 @@
+# The program uses only stable features (core::arch::asm is stable),
+# and the default toolchain already has the bare-metal target.
+[toolchain]
+channel = "stable"
+targets = ["x86_64-unknown-none"]

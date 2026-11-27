@@ -1,0 +1,15 @@
+# Build the program for the bare-metal target by default, linked at
+# the user code base (0x800000) by linker.ld. Host unit tests still
+# run with an explicit host target:
+#   cargo test --target x86_64-unknown-linux-gnu
+# (plain `cargo test` would try to *run* tests on x86_64-unknown-none,
+# which has no OS to run them under.)
+[build]
+target = "x86_64-unknown-none"
+
+[target.x86_64-unknown-none]
+# -Tlinker.ld: link at the user code base (0x800000).
+# -no-pie: a static ET_EXEC, not a PIE — the kernel loads the
+# segments verbatim at their linked vaddrs, with no dynamic loader
+# to apply relocations or add a load base.
+rustflags = ["-C", "link-arg=-Tlinker.ld", "-C", "link-arg=-no-pie"]
