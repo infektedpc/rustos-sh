@@ -22,6 +22,10 @@ test = false
 # program must NOT declare its own — that was the Batch 9 exit(1)
 # bug (a second, never-initialised allocator).
 rustos-libc = { path = "../rustos-libc", features = ["global-allocator"] }
+# The IPC message length cap, for the receive buffer in
+# `drain_ipc` (Batch 12): a buffer of exactly `MAX_MSG_LEN`
+# always holds the longest message the kernel can queue.
+rustos-ipc = { path = "../rustos-ipc" }
 
 [profile.dev]
 panic = "abort"

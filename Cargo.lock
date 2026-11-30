@@ -3,12 +3,25 @@
 version = 4
 
 [[package]]
+name = "rustos-ipc"
+version = "0.1.0"
+
+[[package]]
 name = "rustos-libc"
 version = "0.1.0"
+dependencies = [
+ "rustos-ipc",
+ "rustos-syscall",
+]
 
 [[package]]
 name = "rustos-sh"
 version = "0.1.0"
 dependencies = [
+ "rustos-ipc",
  "rustos-libc",
 ]
+
+[[package]]
+name = "rustos-syscall"
+version = "0.1.0"

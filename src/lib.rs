@@ -4,8 +4,15 @@
 //! it prints a prompt (`rustos> `), reads lines from the keyboard
 //! via the `read` syscall (fd 0), echoes each character as typed
 //! with backspace line editing, and runs builtins (`help`, `echo`,
-//! `uptime`, `exit`). It loops until `exit`, then exits 0 — the
+//! `uptime`, `msg`, `exit`). It loops until `exit`, then exits 0 — the
 //! kernel keeps running (worker + uptime continue, as in Batch 8).
+//!
+//! Batch 12: the shell is the IPC receiver. While it polls for a
+//! keystroke it drains its mailbox (`msg_try_recv`) and prints each
+//! arriving message as `ipc: <msg>` on its own line, then re-prints
+//! the prompt and the line typed so far; the `msg <pid> <text>`
+//! builtin sends a message to another task's mailbox, so the
+//! exchange can be driven interactively from the keyboard.
 //!
 //! The program logic lives here, in the library, so host tests can
 //! drive it through a [`MockBackend`]: no real syscall is ever
@@ -63,6 +70,49 @@ pub fn split_command(line: &str) -> (&str, &str) {
     (&line[..end], line[end..].trim_start())
 }
 
+/// Drain this task's mailbox with `msg_try_recv`, printing each
+/// message as `ipc: <msg>` on its own line, then re-print the
+/// prompt and the line typed so far (the message print moved the
+/// cursor to a fresh line, so the editing context is restored).
+/// `line` is the partial line already typed. Returns true when
+/// anything was printed.
+///
+/// Called from [`read_line`]'s poll loop, on every empty read —
+/// the shell's mailbox is checked as often as the keyboard is.
+/// A return longer than the buffer can never come from the real
+/// kernel (it only copies what fits, and a too-small buffer is
+/// `-EINVAL`, not a short read); the guard stops the drain
+/// instead of slicing past the buffer if a backend ever reports
+/// one anyway.
+fn drain_ipc(sys: &mut Syscalls, line: &[u8]) -> bool {
+    let mut buf = [0u8; rustos_ipc::MAX_MSG_LEN];
+    let mut printed = false;
+    loop {
+        match sys.msg_try_recv(&mut buf) {
+            Ok(n) if n <= buf.len() => {
+                if !printed && !line.is_empty() {
+                    // The partial line is already echoed on this
+                    // row: move to a fresh one before printing.
+                    let _ = sys.write(FD_STDOUT, b"\n");
+                }
+                let msg = core::str::from_utf8(&buf[..n]).unwrap_or("<non-utf8>");
+                uprintln!(sys, "ipc: {}", msg);
+                printed = true;
+            }
+            _ => break,
+        }
+    }
+    if printed {
+        uprint!(
+            sys,
+            "{}{}",
+            PROMPT,
+            core::str::from_utf8(line).unwrap_or("")
+        );
+    }
+    printed
+}
+
 /// Read one line from stdin into `line`, echoing as it goes.
 /// Returns the line length (without the terminator).
 ///
@@ -106,9 +156,12 @@ fn read_line(sys: &mut Syscalls, line: &mut [u8; MAX_LINE]) -> usize {
                     _ => {} // Control bytes, ESC sequences: ignore.
                 }
             }
-            // Nothing waiting (or a 0-byte read): give the CPU up
-            // and try again.
+            // Nothing waiting (or a 0-byte read): drain any IPC
+            // messages first (they print on their own lines and
+            // the prompt + partial line are re-printed), then
+            // give the CPU up and try again.
             _ => {
+                drain_ipc(sys, &line[..len]);
                 let _ = sys.yield_now();
             }
         }
@@ -126,11 +179,28 @@ fn run_command(sys: &mut Syscalls, cmd: &str, rest: &str) -> bool {
             uprintln!(sys, "  help          show this help");
             uprintln!(sys, "  echo <text>   print text");
             uprintln!(sys, "  uptime        milliseconds since boot");
+            uprintln!(sys, "  msg <pid> <text>  send a message to another task");
             uprintln!(sys, "  exit          exit the shell (code 0)");
             true
         }
         "echo" => {
             uprintln!(sys, "{}", rest);
+            true
+        }
+        "msg" => {
+            // `msg <pid> <text>`: send <text> to <pid>'s mailbox
+            // (Batch 12). The rest after the pid word is the
+            // message verbatim, spaces included. A bad pid or no
+            // text is the usage line; a failed send (unknown pid,
+            // full mailbox, over-long text) prints the errno.
+            let (pid_s, text) = split_command(rest);
+            match pid_s.parse::<u32>() {
+                Ok(pid) if !text.is_empty() => match sys.msg_send(pid, text.as_bytes()) {
+                    Ok(n) => uprintln!(sys, "msg: sent {} bytes to pid {}", n, pid),
+                    Err(e) => uprintln!(sys, "msg: {}", e),
+                },
+                _ => uprintln!(sys, "usage: msg <pid> <text>"),
+            }
             true
         }
         "uptime" => {
@@ -178,7 +248,10 @@ pub fn main() -> i32 {
 mod tests {
     use super::*;
     use std::collections::VecDeque;
-    use rustos_libc::{MockBackend, SyscallBackend, FD_STDERR, SYS_WRITE};
+    use rustos_libc::{
+        MockBackend, SyscallBackend, FD_STDERR, SYS_MSG_RECV, SYS_MSG_SEND, SYS_MSG_TRY_RECV,
+        SYS_WRITE,
+    };
 
     /// Drive `run` through a mock with a whole typed session queued
     /// on stdin, then hand the mock back for assertions. Writes
@@ -296,14 +369,23 @@ mod tests {
     /// A backend whose reads follow a script, for the EAGAIN path
     /// the plain mock cannot express (it cannot refill stdin
     /// mid-run). Writes are captured; `SYS_UPTIME` returns
-    /// `uptime_ms`; `SYS_YIELD` is counted; everything else returns
-    /// `default_return`.
+    /// `uptime_ms`; `SYS_YIELD` is counted; `SYS_MSG_SEND`
+    /// records the (dst pid, payload) and reports the byte count;
+    /// `SYS_MSG_RECV` / `SYS_MSG_TRY_RECV` deliver from
+    /// `ipc_inbox` (whole message only — a too-small buffer is
+    /// `-EINVAL` and the message stays queued) or `-EAGAIN` when
+    /// it is empty; everything else returns `default_return`.
     struct ScriptedBackend {
         reads: VecDeque<ReadStep>,
         pub output: Vec<u8>,
         pub yields: usize,
         pub uptime_ms: u64,
         default_return: i64,
+        /// `(dst pid, payload)` passed to `SYS_MSG_SEND`.
+        pub ipc_sent: Vec<(u32, Vec<u8>)>,
+        /// Messages waiting in this task's mailbox, for
+        /// `SYS_MSG_RECV` / `SYS_MSG_TRY_RECV`.
+        pub ipc_inbox: VecDeque<Vec<u8>>,
     }
 
     impl ScriptedBackend {
@@ -314,7 +396,15 @@ mod tests {
                 yields: 0,
                 uptime_ms: 0,
                 default_return: 4096,
+                ipc_sent: Vec::new(),
+                ipc_inbox: VecDeque::new(),
             }
+        }
+
+        /// Queue one message for the next `SYS_MSG_RECV` /
+        /// `SYS_MSG_TRY_RECV` calls to deliver.
+        fn push_ipc(&mut self, msg: &[u8]) {
+            self.ipc_inbox.push_back(msg.to_vec());
         }
     }
 
@@ -346,6 +436,30 @@ mod tests {
                     self.yields += 1;
                     0
                 }
+                SYS_MSG_SEND => {
+                    let n = (a2 as usize).min(1024);
+                    let bytes = unsafe { core::slice::from_raw_parts(a1 as *const u8, n) };
+                    self.ipc_sent.push((a0 as u32, bytes.to_vec()));
+                    a2 as i64
+                }
+                SYS_MSG_RECV | SYS_MSG_TRY_RECV => {
+                    // Whole-message delivery, like the kernel:
+                    // a too-small buffer is -EINVAL and the
+                    // message stays queued; an empty inbox is
+                    // -EAGAIN.
+                    match self.ipc_inbox.front() {
+                        None => -11,
+                        Some(msg) if msg.len() > a1 as usize => -22,
+                        Some(msg) => {
+                            let msg = msg.clone();
+                            self.ipc_inbox.pop_front();
+                            let buf =
+                                unsafe { core::slice::from_raw_parts_mut(a0 as *mut u8, msg.len()) };
+                            buf.copy_from_slice(&msg);
+                            msg.len() as i64
+                        }
+                    }
+                }
                 _ => self.default_return,
             }
         }
@@ -355,7 +469,9 @@ mod tests {
     fn eagain_yields_and_retries_instead_of_spinning() {
         // Nothing waiting, then "exit\r" arrives a step later: the
         // shell yields exactly once on the empty read and then
-        // processes the line.
+        // processes the line. The empty read also drains the IPC
+        // mailbox (Batch 12) — with nothing queued, nothing
+        // prints and the session is unchanged.
         let mut backend = ScriptedBackend::new(vec![
             ReadStep::Again,
             ReadStep::Text(b"exit\r".to_vec()),
@@ -368,6 +484,91 @@ mod tests {
         assert_eq!(backend.yields, 1);
         let out = String::from_utf8_lossy(&backend.output);
         assert_eq!(out.matches(PROMPT).count(), 1, "output: {out}");
+        assert!(!out.contains("ipc:"), "output: {out}");
+    }
+
+    #[test]
+    fn ipc_message_prints_while_waiting_and_reprints_the_line() {
+        // Batch 12: the shell types "ec", then an empty read
+        // drains a queued IPC message — it prints on its own
+        // line and the prompt + the partial line are re-printed —
+        // then "ho\r" completes "echo" and the session exits.
+        let mut backend = ScriptedBackend::new(vec![
+            ReadStep::Text(b"ec".to_vec()),
+            ReadStep::Again,
+            ReadStep::Text(b"ho\r".to_vec()),
+            ReadStep::Text(b"exit\r".to_vec()),
+        ]);
+        backend.push_ipc(b"hello from pid 2");
+        let code = {
+            let mut sys = Syscalls::new(&mut backend);
+            run(&mut sys)
+        };
+        assert_eq!(code, 0);
+        let out = String::from_utf8_lossy(&backend.output);
+        assert!(
+            out.contains("rustos> ec\nipc: hello from pid 2\nrustos> echo"),
+            "output: {out}"
+        );
+        // The message was delivered exactly once.
+        assert_eq!(out.matches("ipc: hello from pid 2").count(), 1, "output: {out}");
+    }
+
+    #[test]
+    fn ipc_drain_delivers_every_queued_message() {
+        // Two messages queued: both print, in order, before the
+        // shell yields and the session exits.
+        let mut backend = ScriptedBackend::new(vec![
+            ReadStep::Again,
+            ReadStep::Text(b"exit\r".to_vec()),
+        ]);
+        backend.push_ipc(b"one");
+        backend.push_ipc(b"two");
+        let code = {
+            let mut sys = Syscalls::new(&mut backend);
+            run(&mut sys)
+        };
+        assert_eq!(code, 0);
+        let out = String::from_utf8_lossy(&backend.output);
+        assert!(out.contains("ipc: one\nipc: two\n"), "output: {out}");
+        // Nothing typed yet, so no leading blank line and the
+        // prompt is re-printed once after the drain.
+        assert!(out.contains("rustos> ipc: one"), "output: {out}");
+    }
+
+    #[test]
+    fn msg_builtin_sends_to_a_pid() {
+        // `msg 2 hello there`: the text after the pid word is the
+        // message verbatim, spaces included; the send is recorded
+        // and the byte count is reported.
+        let mut backend = ScriptedBackend::new(vec![ReadStep::Text(
+            b"msg 2 hello there\rexit\r".to_vec(),
+        )]);
+        let code = {
+            let mut sys = Syscalls::new(&mut backend);
+            run(&mut sys)
+        };
+        assert_eq!(code, 0);
+        assert_eq!(backend.ipc_sent, vec![(2, b"hello there".to_vec())]);
+        let out = String::from_utf8_lossy(&backend.output);
+        assert!(out.contains("msg: sent 11 bytes to pid 2"), "output: {out}");
+    }
+
+    #[test]
+    fn msg_builtin_usage_on_bad_args() {
+        // No pid, a non-numeric pid, and no text are all the
+        // usage line — and no send is recorded for any of them.
+        let mut backend = ScriptedBackend::new(vec![ReadStep::Text(
+            b"msg\rmsg abc hi\rmsg 2\rexit\r".to_vec(),
+        )]);
+        let code = {
+            let mut sys = Syscalls::new(&mut backend);
+            run(&mut sys)
+        };
+        assert_eq!(code, 0);
+        assert!(backend.ipc_sent.is_empty());
+        let out = String::from_utf8_lossy(&backend.output);
+        assert_eq!(out.matches("usage: msg <pid> <text>").count(), 3, "output: {out}");
     }
 
     #[test]
