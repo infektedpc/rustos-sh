@@ -13,3 +13,11 @@ target = "x86_64-unknown-none"
 # segments verbatim at their linked vaddrs, with no dynamic loader
 # to apply relocations or add a load base.
 rustflags = ["-C", "link-arg=-Tlinker.ld", "-C", "link-arg=-no-pie"]
+
+[target.riscv64gc-unknown-none-elf]
+# -Tlinker-riscv.ld: link at the riscv user code base (0x82000000).
+# -no-pie: same as x86 — the kernel loads the segments verbatim.
+# (Phase 3 of the RISC-V port; the riscv binary is not loaded at
+# boot yet — Phase 4 wires the UART input and the init spawn — but
+# the binary builds and the kernel's spawn table already knows it.)
+rustflags = ["-C", "link-arg=-Tlinker-riscv.ld", "-C", "link-arg=-no-pie"]

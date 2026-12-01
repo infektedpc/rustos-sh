@@ -2,4 +2,11 @@
 # and the default toolchain already has the bare-metal target.
 [toolchain]
 channel = "stable"
-targets = ["x86_64-unknown-none"]
+# riscv64gc-unknown-none-elf: Phase 0 of the RISC-V port — the
+# program *libraries* check against it (`cargo check --target
+# riscv64gc-unknown-none-elf --lib`). The riscv64 program *binaries*
+# are Phase 1/3 (they need a riscv `_start` + linker script; the
+# x86 `_start` reads StartInfo from [rsp] and the x86 linker script
+# pins the x86 layout), so the target is listed here for the lib
+# check, not for a riscv binary yet.
+targets = ["x86_64-unknown-none", "riscv64gc-unknown-none-elf"]

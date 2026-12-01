@@ -26,6 +26,9 @@ rustos-libc = { path = "../rustos-libc", features = ["global-allocator"] }
 # `drain_ipc` (Batch 12): a buffer of exactly `MAX_MSG_LEN`
 # always holds the longest message the kernel can queue.
 rustos-ipc = { path = "../rustos-ipc" }
+# The coreutils library (Batch 14): `ls` / `cat` / `uname` /
+# `clear` as shell builtins over the ramdisk root fs.
+rustos-coreutils = { path = "../rustos-coreutils" }
 
 [profile.dev]
 panic = "abort"

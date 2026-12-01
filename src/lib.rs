@@ -4,8 +4,17 @@
 //! it prints a prompt (`rustos> `), reads lines from the keyboard
 //! via the `read` syscall (fd 0), echoes each character as typed
 //! with backspace line editing, and runs builtins (`help`, `echo`,
-//! `uptime`, `msg`, `exit`). It loops until `exit`, then exits 0 — the
+//! `uptime`, `msg`, `exit`, plus `ls`, `cat`, `uname`, `clear`
+//! from `rustos-coreutils` over the ramdisk root fs — Batch 14).
+//! It loops until `exit`, then exits 0 — the
 //! kernel keeps running (worker + uptime continue, as in Batch 8).
+//!
+//! Phase 9 (RISC-V): the `fault` builtin — the per-task page
+//! table proof. It reads hello's slot from sh: under the shared
+//! table that read succeeded (hello's pages were mapped readable
+//! for every task); under per-task tables it faults (load page
+//! fault, cause 13), the kernel kills only sh, and init restarts
+//! it — the prompt comes back, hello and the kernel untouched.
 //!
 //! Batch 12: the shell is the IPC receiver. While it polls for a
 //! keystroke it drains its mailbox (`msg_try_recv`) and prints each
@@ -57,6 +66,17 @@ pub const PROMPT: &str = "rustos> ";
 /// Longest input line, in bytes. Further printable characters are
 /// ignored (not stored, not echoed) once the line is full.
 pub const MAX_LINE: usize = 256;
+
+/// Hello's slot — the address the `fault` builtin reads (Phase 9:
+/// the per-task page-table proof). riscv64: hello lives at
+/// 0x83000000; x86_64: hello lives at 0x400000.
+#[cfg(target_arch = "riscv64")]
+pub const HELLO_SLOT_ADDR: usize = 0x8300_0000;
+/// Hello's slot — the address the `fault` builtin reads (Phase 9:
+/// the per-task page-table proof). riscv64: hello lives at
+/// 0x83000000; x86_64: hello lives at 0x400000.
+#[cfg(not(target_arch = "riscv64"))]
+pub const HELLO_SLOT_ADDR: usize = 0x400000;
 
 /// Split a line into its first word and the rest: `"echo a  b"`
 /// gives `("echo", "a  b")` — the rest keeps its inner spacing (so
@@ -180,11 +200,60 @@ fn run_command(sys: &mut Syscalls, cmd: &str, rest: &str) -> bool {
             uprintln!(sys, "  echo <text>   print text");
             uprintln!(sys, "  uptime        milliseconds since boot");
             uprintln!(sys, "  msg <pid> <text>  send a message to another task");
+            uprintln!(sys, "  ls [path]     list a directory (default /)");
+            uprintln!(sys, "  cat <path>    print a file");
+            uprintln!(sys, "  write <path> <text>  write text to a file (disk partition)");
+            uprintln!(sys, "  uname         print system name");
+            uprintln!(sys, "  ping [ip]     ping an address (default 10.0.2.2, the QEMU gateway)");
+            uprintln!(sys, "  fault         read hello's slot (per-task page-table proof: faults, kills only this shell)");
+            uprintln!(sys, "  clear         clear the screen");
             uprintln!(sys, "  exit          exit the shell (code 0)");
             true
         }
         "echo" => {
             uprintln!(sys, "{}", rest);
+            true
+        }
+        "ls" => {
+            // Batch 14: `ls [path]` over the ramdisk root fs. The
+            // first word of the rest is the path; no argument
+            // lists `/`. Extra words are ignored.
+            let (path, _) = split_command(rest);
+            let path = if path.is_empty() { None } else { Some(path) };
+            rustos_coreutils::ls(sys, path);
+            true
+        }
+        "cat" => {
+            // Batch 14: `cat <path>` streams the file to stdout.
+            let (path, _) = split_command(rest);
+            let path = if path.is_empty() { None } else { Some(path) };
+            rustos_coreutils::cat(sys, path);
+            true
+        }
+        "uname" => {
+            rustos_coreutils::uname(sys);
+            true
+        }
+        "write" => {
+            // Batch 15: `write <path> <text>` — the first word of
+            // the rest is the path, the remainder is the text
+            // verbatim, spaces included (like `msg`'s text).
+            let (path, text) = split_command(rest);
+            let path = if path.is_empty() { None } else { Some(path) };
+            rustos_coreutils::write(sys, path, text);
+            true
+        }
+        "clear" => {
+            rustos_coreutils::clear(sys);
+            true
+        }
+        "ping" => {
+            // Phase 7: `ping [ip]` — the first word of the rest
+            // is the target; no argument pings the gateway.
+            // Extra words are ignored.
+            let (target, _) = split_command(rest);
+            let target = if target.is_empty() { None } else { Some(target) };
+            rustos_coreutils::ping(sys, target);
             true
         }
         "msg" => {
@@ -208,6 +277,36 @@ fn run_command(sys: &mut Syscalls, cmd: &str, rest: &str) -> bool {
                 Ok(ms) => uprintln!(sys, "uptime: {} ms", ms),
                 Err(e) => uprintln!(sys, "uptime: {}", e),
             }
+            true
+        }
+        "fault" => {
+            // Phase 9: the isolation proof — read hello's slot
+            // from sh. Under per-task tables (riscv64) the address
+            // is unmapped in this task's root, so the load faults
+            // (cause 13), the kernel kills only this shell, and
+            // init restarts it — the prompt comes back, hello and
+            // the kernel untouched. Under the shared table (x86)
+            // the read succeeds and prints the byte: no isolation
+            // there, by design. The read is volatile (never
+            // optimised away) and skipped in test builds — a host
+            // test process has no mapping at that address, and a
+            // SIGSEGV in the test binary would prove nothing.
+            uprintln!(
+                sys,
+                "fault: reading {:#x} (hello's slot)...",
+                HELLO_SLOT_ADDR
+            );
+            #[cfg(not(test))]
+            {
+                let byte = unsafe { core::ptr::read_volatile(HELLO_SLOT_ADDR as *const u8) };
+                uprintln!(
+                    sys,
+                    "fault: read {:#x} — no fault (shared table, no isolation)",
+                    byte
+                );
+            }
+            #[cfg(test)]
+            uprintln!(sys, "fault: (test build — no read)");
             true
         }
         "exit" => false,
@@ -282,6 +381,12 @@ mod tests {
         assert!(out.contains("rustos shell — builtins:"), "output: {out}");
         assert!(out.contains("echo <text>"), "output: {out}");
         assert!(out.contains("uptime"), "output: {out}");
+        // Batch 14: the coreutils builtins are listed too.
+        assert!(out.contains("ls [path]"), "output: {out}");
+        assert!(out.contains("cat <path>"), "output: {out}");
+        assert!(out.contains("uname"), "output: {out}");
+        assert!(out.contains("ping [ip]"), "output: {out}");
+        assert!(out.contains("clear"), "output: {out}");
         // echo reproduces its arguments (inner spacing kept):
         // the typed line echoes, then the command prints it.
         assert!(out.contains("hello world\r\nhello world\n"), "output: {out}");
@@ -295,6 +400,189 @@ mod tests {
         );
         // Input was always ready, so the shell never needed to yield.
         assert_eq!(mock.calls_for(SYS_YIELD).len(), 0);
+    }
+
+    #[test]
+    fn session_ping_dispatches_to_coreutils() {
+        // The mock answers every syscall with `default_return`
+        // (4096), so the ping "RTT" is 4096 ms — the point here
+        // is the dispatch and the output shape, not the network:
+        // `ping` with no argument pings the gateway, `ping <ip>`
+        // pings that address, and both print the reply line.
+        use rustos_libc::SYS_PING;
+        let (mock, code) = run_session(b"ping\rping 10.0.2.2\rping 8.8.8.8\rexit\r");
+        assert_eq!(code, 0);
+        let out = String::from_utf8_lossy(&mock.output);
+        assert!(out.contains("reply from 10.0.2.2: time=4096 ms"), "output: {out}");
+        assert!(out.contains("reply from 8.8.8.8: time=4096 ms"), "output: {out}");
+        let calls = mock.calls_for(SYS_PING);
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0].a0, 0x0a000202);
+        assert_eq!(calls[1].a0, 0x0a000202);
+        assert_eq!(calls[2].a0, 0x08080808);
+    }
+
+    #[test]
+    fn session_fault_prints_intent_and_keeps_running() {
+        // Phase 9: `fault` announces the read it is about to do
+        // (hello's slot) and, in a test build, skips the read
+        // itself — a host test process has no mapping there, and
+        // a SIGSEGV would prove nothing. The shell stays alive
+        // after it (on the box the read faults and init restarts
+        // the shell instead — the test only pins the dispatch and
+        // the announcement, not the fault).
+        let (mock, code) = run_session(b"fault\rexit\r");
+        assert_eq!(code, 0);
+        let out = String::from_utf8_lossy(&mock.output);
+        assert!(
+            out.contains("fault: reading 0x83000000 (hello's slot)...")
+                || out.contains("fault: reading 0x400000 (hello's slot)..."),
+            "output: {out}"
+        );
+        assert!(out.contains("fault: (test build — no read)"), "output: {out}");
+        assert!(out.contains("fault"), "output: {out}");
+    }
+
+    #[test]
+    fn session_ping_bad_address_prints_usage() {
+        let (mock, code) = run_session(b"ping 10.0.2.256\rexit\r");
+        assert_eq!(code, 0);
+        let out = String::from_utf8_lossy(&mock.output);
+        assert!(out.contains("usage: ping [ip]"), "output: {out}");
+    }
+
+    /// Like [`run_session`], but the caller scripts the file
+    /// syscalls first (Batch 14): `open_fds` / `file_reads` on the
+    /// mock model the kernel's ramdisk answers for `ls` / `cat`.
+    fn run_session_with_files(
+        input: &[u8],
+        setup: impl FnOnce(&mut MockBackend),
+    ) -> (MockBackend, i32) {
+        let mut mock = MockBackend::new();
+        mock.default_return = 4096;
+        mock.push_input(input);
+        setup(&mut mock);
+        let code = {
+            let mut sys = Syscalls::new(&mut mock);
+            run(&mut sys)
+        };
+        (mock, code)
+    }
+
+    #[test]
+    fn session_ls_lists_the_root_sorted() {
+        // Batch 14: `ls` opens `/` with O_DIRECTORY, reads one
+        // line per entry, and prints them sorted.
+        let (mock, code) = run_session_with_files(b"ls\rexit\r", |m| {
+            m.push_open_fd(3);
+            m.push_file_read(b"hello.txt\n");
+            m.push_file_read(b"etc/\n");
+            m.push_file_read(b"README.txt\n");
+        });
+        assert_eq!(code, 0);
+        let out = String::from_utf8_lossy(&mock.output);
+        assert_eq!(out.matches(PROMPT).count(), 2, "output: {out}");
+        assert!(
+            out.contains("README.txt\netc/\nhello.txt\n"),
+            "output: {out}"
+        );
+        assert_eq!(mock.open_paths, vec![b"/".to_vec()]);
+    }
+
+    #[test]
+    fn session_ls_missing_and_file() {
+        // Batch 14: a missing path reports it; a file prints just
+        // its basename (Unix behaviour).
+        let (mock, code) = run_session_with_files(b"ls /nope\rls /hello.txt\rexit\r", |m| {
+            m.push_open_fd(-2);
+            m.push_open_fd(-20);
+        });
+        assert_eq!(code, 0);
+        let out = String::from_utf8_lossy(&mock.output);
+        assert!(
+            out.contains("ls: /nope: No such file or directory"),
+            "output: {out}"
+        );
+        assert!(out.contains("\r\nhello.txt\n"), "output: {out}");
+    }
+
+    #[test]
+    fn session_cat_prints_a_file() {
+        // Batch 14: `cat` streams the file to stdout verbatim.
+        let (mock, code) = run_session_with_files(b"cat /hello.txt\rexit\r", |m| {
+            m.push_open_fd(3);
+            m.push_file_read(b"Hello from RustOS!\n");
+        });
+        assert_eq!(code, 0);
+        let out = String::from_utf8_lossy(&mock.output);
+        assert!(out.contains("\r\nHello from RustOS!\n"), "output: {out}");
+        assert_eq!(mock.open_paths, vec![b"/hello.txt".to_vec()]);
+    }
+
+    #[test]
+    fn session_cat_missing_and_usage() {
+        // Batch 14: no argument is the usage line; a missing file
+        // reports it.
+        let (mock, code) = run_session_with_files(b"cat\rcat /nope\rexit\r", |m| {
+            m.push_open_fd(-2);
+        });
+        assert_eq!(code, 0);
+        let out = String::from_utf8_lossy(&mock.output);
+        assert!(out.contains("usage: cat <path>"), "output: {out}");
+        assert!(
+            out.contains("cat: /nope: No such file or directory"),
+            "output: {out}"
+        );
+    }
+
+    #[test]
+    fn session_uname_and_clear() {
+        // Batch 14: `uname` prints the static line; `clear` writes
+        // the erase-display sequence.
+        let (mock, code) = run_session(b"uname\rclear\rexit\r");
+        assert_eq!(code, 0);
+        let out = String::from_utf8_lossy(&mock.output);
+        assert!(out.contains("RustOS 0.1.0 x86_64 rustos\n"), "output: {out}");
+        assert!(out.contains("\x1b[2J\x1b[H"), "output: {out}");
+    }
+
+    #[test]
+    fn session_write_dispatches_with_path_and_verbatim_text() {
+        // Batch 15: `write <path> <text>` splits like `msg` — the
+        // first word is the path, the rest is the text verbatim
+        // (spaces included) — opens O_WRONLY|O_CREAT|O_TRUNC and
+        // closes the fd. The session mock returns 4096 for the
+        // file write, so coreutils (correctly) reports a short
+        // write in the output; the byte-exact write is covered by
+        // rustos-coreutils' own tests, where the return is
+        // controllable. This test checks the shell's dispatch.
+        let (mock, code) = run_session_with_files(
+            b"write /note.txt hello rustos world\rwrite\rwrite /x\rexit\r",
+            |m| {
+                m.push_open_fd(3);
+            },
+        );
+        assert_eq!(code, 0);
+        let out = String::from_utf8_lossy(&mock.output);
+        assert!(!out.contains("unknown command"), "output: {out}");
+        assert_eq!(mock.open_paths, vec![b"/note.txt".to_vec()]);
+        assert_eq!(mock.calls_for(rustos_libc::SYS_OPEN).len(), 1);
+        assert_eq!(
+            mock.calls_for(rustos_libc::SYS_OPEN)[0].a1,
+            (rustos_libc::O_WRONLY | rustos_libc::O_CREAT | rustos_libc::O_TRUNC) as u64
+        );
+        assert_eq!(mock.calls_for(rustos_libc::SYS_CLOSE).len(), 1);
+        assert_eq!(mock.calls_for(rustos_libc::SYS_CLOSE)[0].a0, 3);
+        // No path, or no text, is the usage line (twice).
+        assert_eq!(
+            out.matches("usage: write <path> <text>").count(),
+            2,
+            "output: {out}"
+        );
+        // Help lists the new builtin.
+        let (mock, _) = run_session(b"help\rexit\r");
+        let out = String::from_utf8_lossy(&mock.output);
+        assert!(out.contains("write <path> <text>"), "output: {out}");
     }
 
     #[test]
